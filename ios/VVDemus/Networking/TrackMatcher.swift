@@ -115,7 +115,19 @@ enum TrackMatcher {
         // Spotify row already account for it" — its title, or its artist, which covers the
         // common "Title - Artist Name" upload. Anything left over is treated as possibly naming
         // a different recording and has to survive the whole-title comparison instead.
-        let candidateSuffixIsAccountedFor = candidateTitle.unrecognisedSuffix.allSatisfy {
+        //
+        // One kind of candidate suffix does explain itself: `Channa Mereya (From "Ae Dil Hai
+        // Mushkil")`. YouTube Music names the film on a great many Bollywood songs where Spotify
+        // names it on almost none, so refusing it turned the right recording — same artists, same
+        // length — into a miss. It says where the song is from, not how it was performed. But it
+        // is also the only text telling two films' songs of the same name apart, so it is waived
+        // only when the artists positively agree, and never when Spotify named a film too: then
+        // the two have to be the same film, which is what the token test already asks.
+        let artistScore = wantedArtist.agreement(with: candidateArtist)
+        let soundtrackIsForgivable = wantedTitle.soundtrackSuffix.isEmpty && (artistScore ?? 0) > 0
+        let unexplained = candidateTitle.unrecognisedSuffix
+            + (soundtrackIsForgivable ? [] : candidateTitle.soundtrackSuffix)
+        let candidateSuffixIsAccountedFor = unexplained.allSatisfy {
             wantedTitle.tokens.contains($0) || wantedArtist.tokens.contains($0)
         }
         var titleScore = similarity(wantedTitle.tokens, candidateTitle.tokens)
@@ -125,7 +137,6 @@ enum TrackMatcher {
         }
         guard titleScore >= titleFloor else { return nil }
 
-        let artistScore = wantedArtist.agreement(with: candidateArtist)
         // A cover is titled identically, is often the same length, and differs only here. Total
         // disagreement between two artist names we can both read is therefore fatal rather than
         // merely expensive — this is what keeps Luke Combs' "Fast Car" out of a Tracy Chapman
@@ -214,6 +225,7 @@ enum TrackMatcher {
         var core: [String] = []
 
         var unrecognisedSuffix: [String] = []
+        var soundtrackSuffix: [String] = []
 
         for (index, segment) in segments.enumerated() {
             let segmentTokens = collapsingOriginalMix(segment.tokens)
@@ -226,16 +238,22 @@ enum TrackMatcher {
             if isDecoration(segmentTokens) { continue }
             let surviving = truncatingCredit(segmentTokens)
             tokens += surviving
-            unrecognisedSuffix += surviving
+            if segment.namesSoundtrack {
+                soundtrackSuffix += surviving
+            } else {
+                unrecognisedSuffix += surviving
+            }
         }
 
         guard !tokens.isEmpty else {
             let fallback = tokenise(folded)
-            return NormalisedTitle(tokens: fallback, core: fallback, unrecognisedSuffix: [])
+            return NormalisedTitle(tokens: fallback, core: fallback,
+                                   unrecognisedSuffix: [], soundtrackSuffix: [])
         }
         return NormalisedTitle(tokens: tokens,
                                core: core.isEmpty ? tokens : core,
-                               unrecognisedSuffix: unrecognisedSuffix)
+                               unrecognisedSuffix: unrecognisedSuffix,
+                               soundtrackSuffix: soundtrackSuffix)
     }
 
     /// `tokens` is the title with its non-load-bearing decoration removed; `core` is the title
@@ -243,11 +261,15 @@ enum TrackMatcher {
     struct NormalisedTitle {
         let tokens: [String]
         let core: [String]
-        /// Exactly what `core` drops and `tokens` keeps: suffix material that survived the
-        /// decoration filter because no word in it is one we recognise as packaging. `score`
-        /// reads it to decide whether the core comparison is allowed to throw it away, which is
-        /// the difference between importing "Heat Waves" and importing "Heat Waves (Speed Up)".
+        /// Suffix material that survived the decoration filter because no word in it is one we
+        /// recognise as packaging. `score` reads it to decide whether the core comparison is
+        /// allowed to throw it away, which is the difference between importing "Heat Waves" and
+        /// importing "Heat Waves (Speed Up)". Together with `soundtrackSuffix`, exactly what
+        /// `core` drops and `tokens` keeps.
         let unrecognisedSuffix: [String]
+        /// The words of a `(From "Some Film")` suffix, held apart because `score` can sometimes
+        /// waive them. Still in `tokens`, so `(From "MTV Unplugged")` keeps its variant marker.
+        let soundtrackSuffix: [String]
     }
 
     /// "Original Mix" is the dance catalogue's name for the *original*: on Beatport and in the
@@ -296,11 +318,27 @@ enum TrackMatcher {
         text.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
     }
 
+    private struct Segment {
+        let tokens: [String]
+        let bracketed: Bool
+        let namesSoundtrack: Bool
+    }
+
+    /// `From "Jawan"`, with the quotes required. They are how the catalogue writes a film title,
+    /// and they are what separates it from "(From the Basement)", which names a session — a
+    /// different recording by the same artist, and often of much the same length.
+    private static func namesSoundtrack(_ segment: String) -> Bool {
+        let text = segment.trimmingCharacters(in: .whitespaces)
+        guard text.hasPrefix("from ") else { return false }
+        let rest = text.dropFirst("from ".count).drop(while: \.isWhitespace)
+        return rest.first.map { "\"\u{201C}\u{201D}".contains($0) } ?? false
+    }
+
     /// Splits a folded title into its title-proper and its suffixes. Brackets of any of the three
     /// kinds start a segment; outside brackets, a *spaced* dash does — an unspaced one is part of
     /// a word ("Spider-Man", "Marie-Jeanne") and must not split anything.
-    private static func segmented(_ folded: String) -> [(tokens: [String], bracketed: Bool)] {
-        var segments: [(tokens: [String], bracketed: Bool)] = []
+    private static func segmented(_ folded: String) -> [Segment] {
+        var segments: [Segment] = []
         var plain = ""
         var bracketed = ""
         var depth = 0
@@ -313,8 +351,20 @@ enum TrackMatcher {
             }
             for piece in text.components(separatedBy: " - ") {
                 let tokens = tokenise(piece)
-                if !tokens.isEmpty { segments.append((tokens, false)) }
+                if !tokens.isEmpty {
+                    segments.append(Segment(tokens: tokens, bracketed: false,
+                                            namesSoundtrack: namesSoundtrack(piece)))
+                }
             }
+        }
+
+        func flushBracketed() {
+            let tokens = tokenise(bracketed)
+            if !tokens.isEmpty {
+                segments.append(Segment(tokens: tokens, bracketed: true,
+                                        namesSoundtrack: namesSoundtrack(bracketed)))
+            }
+            bracketed = ""
         }
 
         for character in folded {
@@ -323,9 +373,7 @@ enum TrackMatcher {
                 depth += 1
             } else if ")]}".contains(character) {
                 if depth == 1 {
-                    let tokens = tokenise(bracketed)
-                    bracketed = ""
-                    if !tokens.isEmpty { segments.append((tokens, true)) }
+                    flushBracketed()
                 } else if depth > 1 {
                     bracketed.append(character)
                 }
@@ -339,10 +387,7 @@ enum TrackMatcher {
 
         // An unclosed bracket is common in scraped titles; treat what follows it as a segment
         // rather than losing it.
-        if depth > 0 {
-            let tokens = tokenise(bracketed)
-            if !tokens.isEmpty { segments.append((tokens, true)) }
-        }
+        if depth > 0 { flushBracketed() }
         flushPlain()
         return segments
     }

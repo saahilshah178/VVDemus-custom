@@ -59,6 +59,54 @@ final class TrackMatcherTests: XCTestCase {
         XCTAssertEqual(TrackMatcher.bestMatch(for: wanted, among: candidates)?.videoId, "v1")
     }
 
+    /// The mirror image, and the shape of nearly every Bollywood miss: YouTube Music names the
+    /// film and Spotify does not. All three rows are real ones, refused although the artists and
+    /// the length agreed exactly.
+    func testAFilmNamedOnlyOnTheYouTubeSideIsStillTheSameRecording() {
+        let rows: [(SpotifyTrack, Track)] = [
+            (spotify("Bulleya", "Pritam, Amit Mishra, Shilpa Rao", 348_000),
+             Fixtures.track("v1", title: "Bulleya (From \"Ae Dil Hai Mushkil\")",
+                            artist: "Pritam, Amit Mishra, Shilpa Rao", durationSeconds: 349)),
+            (spotify("Channa Mereya", "Pritam, Arijit Singh", 289_000),
+             Fixtures.track("v1", title: "Channa Mereya [From \u{201C}Ae Dil Hai Mushkil\u{201D}]",
+                            artist: "Arijit Singh", durationSeconds: 290)),
+            (spotify("Bom Diggy Diggy", "Zack Knight, Jasmin Walia", 238_000),
+             Fixtures.track("v1", title: "Bom Diggy Diggy - From \"Sonu Ke Titu Ki Sweety\"",
+                            artist: "Zack Knight, Jasmin Walia", durationSeconds: 239)),
+        ]
+        for (wanted, candidate) in rows {
+            XCTAssertEqual(TrackMatcher.bestMatch(for: wanted, among: [candidate])?.videoId, "v1",
+                           "\(candidate.title) is \(wanted.title)")
+        }
+    }
+
+    /// What waiving the film name must not let in. Each is a different recording whose only tell
+    /// is in or beside that suffix.
+    func testNamingAFilmDoesNotExcuseADifferentRecording() {
+        let wanted = spotify("Bulleya", "Pritam, Amit Mishra, Shilpa Rao", 348_000)
+        let refused: [(String, String, Int)] = [
+            ("Bulleya (From \"Sultan\")", "Vishal and Sheykhar, Papon", 350),
+            ("Bulleya (From \"Sultan\")", "Unknown Artist", 348),
+            ("Bulleya (Desi Mix) [From \"Ae Dil Hai Mushkil\"]", "Pritam, Amit Mishra", 348),
+            ("Bulleya (Bass Boosted) [From \"Ae Dil Hai Mushkil\"]", "Pritam, Amit Mishra", 348),
+            ("Bulleya (From \"MTV Unplugged\")", "Pritam, Amit Mishra", 348),
+            ("Bulleya (From the Basement)", "Pritam, Amit Mishra", 348),
+        ]
+        for (title, artist, seconds) in refused {
+            let candidate = Fixtures.track("v1", title: title, artist: artist, durationSeconds: seconds)
+            XCTAssertNil(TrackMatcher.bestMatch(for: wanted, among: [candidate]), "\(title) by \(artist)")
+        }
+
+        XCTAssertNil(
+            TrackMatcher.bestMatch(
+                for: spotify("Bulleya (From \"Ae Dil Hai Mushkil\")", "Pritam", 348_000),
+                among: [Fixtures.track("v1", title: "Bulleya (From \"Sultan\")",
+                                       artist: "Pritam", durationSeconds: 348)]
+            ),
+            "Both sides named a film, and they are not the same one"
+        )
+    }
+
     /// Pins the decoration vocabulary itself, which the two tests above do not: they were both
     /// carried by the core comparison, so emptying `decorationWords` entirely — or dropping any
     /// single word from it, "remastered" included — left every assertion in this file green
